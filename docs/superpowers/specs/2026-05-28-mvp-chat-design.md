@@ -45,14 +45,14 @@ A minimal chat application that demonstrates end-to-end streaming from an LLM to
 │  │  MAF Agent                                     │   │
 │  │  - OpenAIChatCompletionClient                  │   │
 │  │  - model: qwen3.6-flash                        │   │
-│  │  - base_url: dashscope-intl.aliyuncs.com       │   │
+│  │  - base_url: dashscope.aliyuncs.com       │   │
 │  │  - stream: true                                │   │
 │  └────┬───────────────────────────────────────────┘   │
 └───────┼───────────────────────────────────────────────┘
         │  OpenAI-compatible SSE
 ┌───────▼───────────────────────────────────────────────┐
 │  Bailian (Alibaba Cloud)                              │
-│  dashscope-intl.aliyuncs.com/compatible-mode/v1       │
+│  dashscope.aliyuncs.com/compatible-mode/v1       │
 │  Model: qwen3.6-flash                                 │
 └───────────────────────────────────────────────────────┘
 ```
@@ -135,7 +135,7 @@ from agent_framework.openai import OpenAIChatCompletionClient
 def create_agent() -> Agent:
     client = OpenAIChatCompletionClient(
         model="qwen3.6-flash",
-        base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         api_key=os.environ["DASHSCOPE_API_KEY"],
     )
     return Agent(
