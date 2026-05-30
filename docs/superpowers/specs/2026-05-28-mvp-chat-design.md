@@ -15,6 +15,7 @@ A minimal chat application that demonstrates end-to-end streaming from an LLM to
 - Streaming chat: user types a message, sees the assistant's response appear token-by-token
 - Uses `qwen3.6-flash` on Bailian (Alibaba Cloud) as the LLM provider
 - Backend built with Microsoft Agent Framework (MAF)
+- Server-side conversation memory via MAF's `AgentSession` + `InMemoryHistoryProvider`
 
 ### Non-Goals (deferred)
 
@@ -35,24 +36,29 @@ A minimal chat application that demonstrates end-to-end streaming from an LLM to
 │  └──────────┘                └────────────────────┘  │
 └──────────────────────────────────────────────────────┘
          │                              ▲
-         │  { messages: [...] }         │  SSE: data: {text}\n\n
+         │  { message, session_id }     │  SSE: data: {text}\n\n
          ▼                              │
 ┌──────────────────────────────────────────────────────┐
 │  Backend: FastAPI + MAF          localhost:8000      │
 │  POST /chat → StreamingResponse                      │
 │       │                                               │
 │  ┌────▼──────────────────────────────────────────┐   │
-│  │  MAF Agent                                     │   │
+│  │  Session Manager (in-memory dict)              │   │
+│  │  session_id → AgentSession                     │   │
+│  └────┬───────────────────────────────────────────┘   │
+│  ┌────▼──────────────────────────────────────────┐   │
+│  │  MAF Agent + AgentSession                      │   │
 │  │  - OpenAIChatCompletionClient                  │   │
 │  │  - model: qwen3.6-flash                        │   │
-│  │  - base_url: dashscope.aliyuncs.com       │   │
+│  │  - base_url: dashscope.aliyuncs.com            │   │
+│  │  - InMemoryHistoryProvider (auto-injected)     │   │
 │  │  - stream: true                                │   │
 │  └────┬───────────────────────────────────────────┘   │
 └───────┼───────────────────────────────────────────────┘
         │  OpenAI-compatible SSE
 ┌───────▼───────────────────────────────────────────────┐
 │  Bailian (Alibaba Cloud)                              │
-│  dashscope.aliyuncs.com/compatible-mode/v1       │
+│  dashscope.aliyuncs.com/compatible-mode/v1            │
 │  Model: qwen3.6-flash                                 │
 └───────────────────────────────────────────────────────┘
 ```
@@ -61,8 +67,9 @@ A minimal chat application that demonstrates end-to-end streaming from an LLM to
 
 - Frontend calls backend (not Bailian directly) — backend owns LLM config and API key
 - Streaming is end-to-end: Bailian → MAF async generator → FastAPI SSE → Next.js ReadableStream
-- Messages sent as JSON array of `{role, content}` objects — full conversation history in each request (client-side history)
-- Stateless backend — no session management or message persistence
+- Server-side conversation memory via MAF's `AgentSession` + auto-injected `InMemoryHistoryProvider` — frontend sends a single message + `session_id`, MAF maintains full history per session
+- Sessions stored in an in-memory dict on the backend — no database needed for MVP
+- Frontend generates a random `session_id` on page load, sends it with every message
 
 ---
 
@@ -156,10 +163,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from agent_framework import AgentSession
 from .agent import create_agent
 
 app = FastAPI()
 agent = create_agent()
+
+# In-memory session store (dict for MVP — no database)
+sessions: dict[str, AgentSession] = {}
 
 app.add_middleware(
     CORSMiddleware,
@@ -169,25 +180,34 @@ app.add_middleware(
 )
 
 class ChatRequest(BaseModel):
-    messages: list[dict]  # [{role, content}, ...]
+    message: str
+    session_id: str
 
 @app.post("/chat")
 async def chat(request: ChatRequest):
+    # Get or create session
+    session = sessions.get(request.session_id)
+    if session is None:
+        session = agent.create_session(session_id=request.session_id)
+        sessions[request.session_id] = session
+
     async def event_stream():
         try:
-            async for update in agent.run(request.messages, stream=True):
+            async for update in agent.run(
+                request.message, session=session, stream=True
+            ):
                 if update.text:
                     yield f"data: {update.text}\n\n"
             yield "data: [DONE]\n\n"
         except Exception as e:
-            # If streaming hasn't started yet, this raises an HTTP error.
-            # If mid-stream, the SSE just ends without [DONE].
             yield f"data: [ERROR] {str(e)}\n\n"
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 ```
 
 **SSE format**: `data: {text_chunk}\n\n`, terminated by `data: [DONE]\n\n`.
+
+**Session flow**: Frontend generates a UUID `session_id` on page load. Sends it with each message. Backend creates an `AgentSession` on first message, reuses it for subsequent messages. MAF's `InMemoryHistoryProvider` auto-injects and maintains conversation history in `session.state`.
 
 ### 4.5 Configuration
 
@@ -232,7 +252,81 @@ type Message = {
 
 // Component state:
 const [messages, setMessages] = useState<Message[]>([]);
+const [sessionId] = useState(() => crypto.randomUUID()); // generated once on mount
 const [isLoading, setIsLoading] = useState(false);
+```
+
+- `messages` array holds displayed conversation — for UI rendering only
+- `sessionId` is a UUID generated on page load, reused for the entire conversation
+- `isLoading` disables input and shows streaming indicator while assistant responds
+
+### 5.4 Streaming Flow
+
+```
+Page loads → generate session_id (crypto.randomUUID())
+User submits message
+  → Append {role:"user", content} to local display messages
+  → POST http://localhost:8000/chat { message: "...", session_id: "abc123" }
+  → Backend looks up/creates AgentSession, MAF loads prior history
+  → Backend calls agent.run(message, session=session, stream=True)
+  → Get ReadableStream from response.body
+  → Read chunks with reader.read()
+  → Parse SSE lines: "data: {text}\n\n"
+  → Append text to accumulating assistant message
+  → Update messages array (React state)
+  → On "data: [DONE]\n\n": finalize, re-enable input
+```
+
+```typescript
+async function sendMessage(message: string, sessionId: string): Promise<Response> {
+  const res = await fetch("http://localhost:8000/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, session_id: sessionId }),
+  });
+  if (!res.ok) {
+    const err = await res.json();
+    throw new Error(err.detail || "Request failed");
+  }
+  return res;
+}
+
+// Stream consumption (inside component):
+const response = await sendMessage(input, sessionId);
+const reader = response.body!.getReader();
+const decoder = new TextDecoder();
+let buffer = "";
+let assistantContent = "";
+
+// Add empty assistant message placeholder
+setMessages(prev => [...prev, { role: "assistant", content: "" }]);
+
+while (true) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+
+  // Process complete SSE events in buffer
+  const lines = buffer.split("\n");
+  buffer = lines.pop() || "";
+
+  for (const line of lines) {
+    if (line.startsWith("data: ")) {
+      const data = line.slice(6);
+      if (data === "[DONE]") break;
+      if (data.startsWith("[ERROR]")) throw new Error(data.slice(8));
+      assistantContent += data;
+      setMessages(prev => {
+        const updated = [...prev];
+        updated[updated.length - 1] = {
+          role: "assistant",
+          content: assistantContent,
+        };
+        return updated;
+      });
+    }
+  }
+}
 ```
 
 - `messages` array holds full conversation — sent as request body each time
@@ -334,7 +428,7 @@ while (true) {
 
 | Scenario | HTTP Status | Behavior |
 |----------|-------------|----------|
-| Invalid request body (missing `messages`) | 422 | Pydantic validation error |
+| Invalid request body (missing `message` or `session_id`) | 422 | Pydantic validation error |
 | Missing `DASHSCOPE_API_KEY` | 500 at startup | App fails to start (fail-fast) |
 | Bailian API error (auth, etc.) | 502 | `HTTPException` before streaming starts |
 | Bailian rate limit | 429 | Error surfaced via MAF exception |
@@ -364,7 +458,7 @@ from httpx import AsyncClient, ASGITransport
 from src.main import app
 
 @pytest.mark.anyio
-async def test_chat_missing_messages():
+async def test_chat_missing_fields():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/chat", json={})
@@ -375,10 +469,11 @@ async def test_chat_valid_request():
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/chat", json={
-            "messages": [{"role": "user", "content": "Hello"}]
+            "message": "Hello",
+            "session_id": "test-session-1"
         })
         assert response.status_code == 200
-        assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+        assert "text/event-stream" in response.headers["content-type"]
 ```
 
 ### Frontend
@@ -396,5 +491,7 @@ Manual testing for MVP. Verify:
 1. **Bailian streaming + tools are mutually exclusive**: `stream=True` cannot be used with `tools` parameter. This is fine for MVP since we don't use tools, but important for future phases.
 2. **`OpenAIChatCompletionClient` uses `OPENAI_API_KEY` env var by default**: We pass `api_key` explicitly to avoid confusion.
 3. **MAF streaming returns `AgentResponseUpdate` objects**: Access `.text` for the text delta. Other fields (`.tool_calls`, `.reasoning`) are unused in MVP.
-4. **BAilian rate limits**: 600 RPM / 600 TPM for standard models. Sufficient for demo use.
+4. **Bailian rate limits**: 600 RPM / 600 TPM for standard models. Sufficient for demo use.
 5. **CORS required for local dev**: Frontend on `:3000`, backend on `:8000` — different origins.
+6. **Session storage is in-memory only**: Sessions are lost on backend restart. For MVP this is acceptable; production would persist `session.to_dict()` to a database.
+7. **`agent.run()` with session takes a string message**, not a message list. MAF handles adding the user message to history via the `InMemoryHistoryProvider`.
