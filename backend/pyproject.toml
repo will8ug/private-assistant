@@ -1,0 +1,18 @@
+[project]
+name = "private-assistant-backend"
+version = "0.1.0"
+description = "MVP chat backend with Microsoft Agent Framework"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "agent-framework>=1.7",
+    "python-dotenv>=1.0",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "httpx>=0.28",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
