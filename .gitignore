@@ -1,0 +1,8 @@
+# Root .gitignore
+node_modules/
+.next/
+.venv/
+.env
+*.pyc
+__pycache__/
+.DS_Store
